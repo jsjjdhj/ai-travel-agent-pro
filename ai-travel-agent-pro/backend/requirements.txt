@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+openai
+icalendar
+python-dotenv
+httpx
+pytest
