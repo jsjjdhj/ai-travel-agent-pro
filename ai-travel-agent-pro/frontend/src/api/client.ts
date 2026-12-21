@@ -1,6 +1,8 @@
 import type {
   CritiqueReport,
   ItineraryData,
+  PlaceQuestionRequest,
+  PlaceQuestionResponse,
   ResearchSource,
   SuggestedMemory,
   TripDetail,
@@ -193,5 +195,31 @@ export class TravelApiClient {
       else if (event === "final") handlers.onFinal?.(data);
       else if (event === "error") handlers.onError?.(data.message || "局部微调失败");
     });
+  }
+
+  /**
+   * 地点细节咨询（只读）：POST /api/trips/{id}/place-qa。
+   * 独立于 refineTripStream；返回 itinerary_changed=false，不生成新版本。
+   */
+  async askPlaceQuestion(
+    tripId: string,
+    payload: PlaceQuestionRequest
+  ): Promise<PlaceQuestionResponse> {
+    const res = await fetch(this.url(`/api/trips/${tripId}/place-qa`), {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const body = await res.json();
+        detail = typeof body?.detail === "string" ? body.detail : JSON.stringify(body?.detail ?? "");
+      } catch {
+        // ignore non-JSON error bodies
+      }
+      throw new Error(detail || `地点咨询失败 (HTTP ${res.status})`);
+    }
+    return res.json();
   }
 }

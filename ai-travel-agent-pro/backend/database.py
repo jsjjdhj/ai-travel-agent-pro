@@ -12,6 +12,8 @@ from schemas import (
     ChatMessageItem,
     CritiqueReport,
     ItineraryData,
+    PlaceQaMessageItem,
+    PlaceQaSource,
     ResearchSource,
     TripDetail,
     TripSummary,
@@ -94,6 +96,19 @@ class Database:
                     role TEXT,
                     content TEXT,
                     related_version INTEGER,
+                    created_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS place_qa_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trip_id TEXT NOT NULL,
+                    version_num INTEGER DEFAULT 1,
+                    day INTEGER NOT NULL,
+                    activity_index INTEGER NOT NULL,
+                    activity_name TEXT DEFAULT '',
+                    question TEXT NOT NULL,
+                    answer TEXT NOT NULL,
+                    sources_json TEXT DEFAULT '[]',
                     created_at TEXT
                 );
 
@@ -293,6 +308,10 @@ class Database:
                 "SELECT * FROM chat_messages WHERE trip_id=? ORDER BY id ASC",
                 (trip_id,),
             ).fetchall()
+            place_qa_rows = conn.execute(
+                "SELECT * FROM place_qa_messages WHERE trip_id=? ORDER BY id ASC",
+                (trip_id,),
+            ).fetchall()
 
         versions: List[VersionSummary] = []
         current_itin: Optional[ItineraryData] = None
@@ -333,6 +352,25 @@ class Database:
             )
             for c in chat_rows
         ]
+        place_qa_messages = [
+            PlaceQaMessageItem(
+                id=q["id"],
+                trip_id=q["trip_id"] or trip_id,
+                version_num=int(q["version_num"] or 1),
+                day=int(q["day"] or 1),
+                activity_index=int(q["activity_index"] or 0),
+                activity_name=q["activity_name"] or "",
+                question=q["question"] or "",
+                answer=q["answer"] or "",
+                sources=[
+                    PlaceQaSource.model_validate(s)
+                    for s in _json_loads(q["sources_json"], [])
+                    if isinstance(s, dict)
+                ],
+                created_at=q["created_at"] or "",
+            )
+            for q in place_qa_rows
+        ]
 
         return TripDetail(
             id=row["id"],
@@ -348,12 +386,14 @@ class Database:
             critique_logs=current_critiques,
             versions=versions,
             chat_messages=chats,
+            place_qa_messages=place_qa_messages,
             created_at=row["created_at"] or "",
         )
 
     def delete_trip(self, trip_id: str) -> bool:
         with self._connect() as conn:
             conn.execute("DELETE FROM chat_messages WHERE trip_id=?", (trip_id,))
+            conn.execute("DELETE FROM place_qa_messages WHERE trip_id=?", (trip_id,))
             conn.execute("DELETE FROM itinerary_versions WHERE trip_id=?", (trip_id,))
             cur = conn.execute("DELETE FROM trips WHERE id=?", (trip_id,))
             conn.commit()
@@ -394,6 +434,95 @@ class Database:
             related_version=related_version,
             created_at=now,
         )
+
+    # ------------------------------------------------------ place QA (read-only Q&A)
+    def add_place_qa_message(
+        self,
+        trip_id: str,
+        version_num: int,
+        day: int,
+        activity_index: int,
+        activity_name: str,
+        question: str,
+        answer: str,
+        sources: Optional[List[Dict[str, Any]]] = None,
+    ) -> PlaceQaMessageItem:
+        """只写入地点咨询独立表；不触碰 itinerary_versions / trips / chat_messages。"""
+        now = _now()
+        normalized_sources: List[Dict[str, str]] = []
+        seen_urls = set()
+        for s in sources or []:
+            if not isinstance(s, dict):
+                continue
+            url = str(s.get("url") or "").strip()
+            title = str(s.get("title") or "").strip()
+            if not (url or title):
+                continue
+            key = url or title
+            if key in seen_urls:
+                continue
+            seen_urls.add(key)
+            normalized_sources.append({"title": title or url, "url": url})
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO place_qa_messages "
+                "(trip_id, version_num, day, activity_index, activity_name, question, answer, sources_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    trip_id,
+                    int(version_num),
+                    int(day),
+                    int(activity_index),
+                    activity_name,
+                    question,
+                    answer,
+                    _json_dumps(normalized_sources),
+                    now,
+                ),
+            )
+            conn.commit()
+            msg_id = int(cur.lastrowid)
+        return PlaceQaMessageItem(
+            id=msg_id,
+            trip_id=trip_id,
+            version_num=int(version_num),
+            day=int(day),
+            activity_index=int(activity_index),
+            activity_name=activity_name,
+            question=question,
+            answer=answer,
+            sources=[PlaceQaSource.model_validate(s) for s in normalized_sources],
+            created_at=now,
+        )
+
+    def list_place_qa_messages(self, trip_id: str) -> List[PlaceQaMessageItem]:
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM place_qa_messages WHERE trip_id=? ORDER BY id ASC",
+                    (trip_id,),
+                ).fetchall()
+        except Exception:
+            return []
+        return [
+            PlaceQaMessageItem(
+                id=r["id"],
+                trip_id=r["trip_id"] or trip_id,
+                version_num=int(r["version_num"] or 1),
+                day=int(r["day"] or 1),
+                activity_index=int(r["activity_index"] or 0),
+                activity_name=r["activity_name"] or "",
+                question=r["question"] or "",
+                answer=r["answer"] or "",
+                sources=[
+                    PlaceQaSource.model_validate(s)
+                    for s in _json_loads(r["sources_json"], [])
+                    if isinstance(s, dict)
+                ],
+                created_at=r["created_at"] or "",
+            )
+            for r in rows
+        ]
 
     # -------------------------------------------------------------- image cache
     def get_cached_image(self, query_key: str) -> Optional[Dict[str, str]]:

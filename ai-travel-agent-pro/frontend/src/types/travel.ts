@@ -133,6 +133,48 @@ export interface ChatMessageItem {
   created_at: string;
 }
 
+/** 地点细节咨询引用到的联网来源（独立于行程调研来源） */
+export interface PlaceQaSource {
+  title: string;
+  url: string;
+}
+
+/** 针对某一站地点的只读咨询记录（不携带 related_version） */
+export interface PlaceQaMessageItem {
+  id: number;
+  trip_id: string;
+  version_num: number;
+  day: number;
+  activity_index: number;
+  activity_name: string;
+  question: string;
+  answer: string;
+  sources: PlaceQaSource[];
+  created_at: string;
+}
+
+export interface PlaceQuestionRequest {
+  day: number;
+  activity_index: number;
+  question: string;
+  version_num?: number | null;
+}
+
+export interface PlaceQuestionResponse {
+  trip_id: string;
+  version_num: number;
+  current_version: number;
+  day: number;
+  activity_index: number;
+  activity_name: string;
+  question: string;
+  answer: string;
+  sources: PlaceQaSource[];
+  /** 恒为 false：地点咨询不会修改行程或生成新版本 */
+  itinerary_changed: boolean;
+  message: PlaceQaMessageItem;
+}
+
 export interface TripDetail {
   id: string;
   title: string;
@@ -147,5 +189,6 @@ export interface TripDetail {
   critique_logs: CritiqueReport[];
   versions: VersionSummary[];
   chat_messages: ChatMessageItem[];
+  place_qa_messages: PlaceQaMessageItem[];
   created_at: string;
 }

@@ -10,9 +10,18 @@ from agents.critic import evaluate_itinerary
 from agents.llm_client import create_deepseek_client
 from agents.memory_extractor import extract_candidate_memories
 from agents.planner import generate_draft_itinerary, refine_itinerary, revise_itinerary
+from agents.place_qa import generate_place_answer
 from agents.researcher import run_researcher
 from database import db
-from schemas import CritiqueReport, ItineraryData, ResearchSource, SuggestedMemory, TripRequest
+from schemas import (
+    CritiqueReport,
+    ItineraryData,
+    PlaceQuestionRequest,
+    PlaceQuestionResponse,
+    ResearchSource,
+    SuggestedMemory,
+    TripRequest,
+)
 from services.geo_resolver import enrich_itinerary_coords
 from services.image_resolver import enrich_itinerary_images
 
@@ -428,3 +437,92 @@ async def refine_trip_stream(
             return
     except Exception as exc:  # pragma: no cover
         yield _sse("error", {"message": f"局部微调异常：{exc}"})
+
+
+def _resolve_place_context(detail: Any, req: PlaceQuestionRequest):
+    """定位被咨询的那一站（按指定版本，缺省当前版本）；找不到时抛 LookupError。"""
+    version_num = req.version_num if req.version_num is not None else detail.current_version
+    version = next((v for v in detail.versions if v.version_num == version_num), None)
+    itinerary = version.itinerary if version is not None else None
+    if itinerary is None and version_num == detail.current_version:
+        itinerary = detail.itinerary
+    if itinerary is None:
+        raise LookupError(f"版本 v{version_num} 不存在")
+
+    day = next((d for d in itinerary.days if d.day == req.day), None)
+    if day is None:
+        raise LookupError(f"第 {req.day} 天不在该版本行程中")
+    if req.activity_index < 0 or req.activity_index >= len(day.activities):
+        raise LookupError("该日程下没有对应的活动，请刷新页面后重试")
+    return version_num, itinerary, day, day.activities[req.activity_index]
+
+
+async def ask_place_question(
+    trip_id: str,
+    req: PlaceQuestionRequest,
+    api_key: Optional[str] = None,
+) -> PlaceQuestionResponse:
+    """POST /api/trips/{trip_id}/place-qa 的业务逻辑（只读旁路，绝不改行程）。
+
+    数据流：读取指定版本的行程 → 只取被问的那一站作为上下文 → 调用地点咨询 Agent
+    → 仅写入独立的 place_qa_messages 表 → 返回 answer。
+    全程不调用 refine_itinerary / add_version / set_current_version / add_chat_message，
+    也不提取长期偏好，因此行程、版本栈、微调对话与长期记忆都保持不变。
+    """
+    detail = db.get_trip(trip_id)
+    if detail is None:
+        raise LookupError("行程不存在")
+    question = (req.question or "").strip()
+    if not question:
+        raise ValueError("问题不能为空")
+
+    version_num, itinerary, day, activity = _resolve_place_context(detail, req)
+    history = [
+        m
+        for m in db.list_place_qa_messages(trip_id)
+        if m.version_num == version_num
+        and m.day == req.day
+        and m.activity_index == req.activity_index
+        and m.activity_name == activity.name
+    ]
+    client = create_deepseek_client(api_key)
+    result = await asyncio.to_thread(
+        generate_place_answer,
+        client,
+        trip_title=itinerary.trip_title,
+        destination=itinerary.destination,
+        total_days=len(itinerary.days),
+        day=day,
+        activity=activity,
+        activity_order=req.activity_index,
+        history=history,
+        question=question,
+    )
+    answer = str((result or {}).get("answer") or "").strip()
+    if not answer:
+        raise RuntimeError("地点咨询没有返回有效答复，请稍后重试")
+    sources = (result or {}).get("sources") or []
+
+    saved = db.add_place_qa_message(
+        trip_id=trip_id,
+        version_num=version_num,
+        day=req.day,
+        activity_index=req.activity_index,
+        activity_name=activity.name,
+        question=question,
+        answer=answer,
+        sources=sources,
+    )
+    return PlaceQuestionResponse(
+        trip_id=trip_id,
+        version_num=version_num,
+        current_version=detail.current_version,
+        day=req.day,
+        activity_index=req.activity_index,
+        activity_name=activity.name,
+        question=question,
+        answer=answer,
+        sources=saved.sources,
+        itinerary_changed=False,
+        message=saved,
+    )

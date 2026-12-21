@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ResearchSource(BaseModel):
@@ -151,6 +151,61 @@ class ChatMessageItem(BaseModel):
     created_at: str = ""
 
 
+class PlaceQaSource(BaseModel):
+    """地点问答引用到的联网来源（仅用于展示，不进入行程调研来源列表）。"""
+
+    title: str = ""
+    url: str = ""
+
+
+class PlaceQaMessageItem(BaseModel):
+    """地点细节问答记录：独立于行程微调对话，不携带 related_version。"""
+
+    id: int
+    trip_id: str = ""
+    version_num: int = 1
+    day: int = 1
+    activity_index: int = 0
+    activity_name: str = ""
+    question: str
+    answer: str
+    sources: List[PlaceQaSource] = Field(default_factory=list)
+    created_at: str = ""
+
+
+class PlaceQuestionRequest(BaseModel):
+    """针对某一站地点的只读咨询请求。"""
+
+    day: int = Field(ge=1)
+    activity_index: int = Field(ge=0)
+    question: str = Field(min_length=1, max_length=500)
+    version_num: Optional[int] = None
+
+    @field_validator("question")
+    @classmethod
+    def _question_not_blank(cls, value: str) -> str:
+        text = (value or "").strip()
+        if not text:
+            raise ValueError("问题不能为空")
+        return text
+
+
+class PlaceQuestionResponse(BaseModel):
+    """地点咨询响应：显式声明 itinerary_changed=False，便于前端与测试断言。"""
+
+    trip_id: str
+    version_num: int
+    current_version: int
+    day: int
+    activity_index: int
+    activity_name: str
+    question: str
+    answer: str
+    sources: List[PlaceQaSource] = Field(default_factory=list)
+    itinerary_changed: bool = False
+    message: PlaceQaMessageItem
+
+
 class TripDetail(BaseModel):
     id: str
     title: str
@@ -165,6 +220,7 @@ class TripDetail(BaseModel):
     critique_logs: List[CritiqueReport] = Field(default_factory=list)
     versions: List[VersionSummary] = Field(default_factory=list)
     chat_messages: List[ChatMessageItem] = Field(default_factory=list)
+    place_qa_messages: List[PlaceQaMessageItem] = Field(default_factory=list)
     created_at: str = ""
 
 

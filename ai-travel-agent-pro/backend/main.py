@@ -13,6 +13,8 @@ import config
 from agents import orchestrator
 from database import db
 from schemas import (
+    PlaceQuestionRequest,
+    PlaceQuestionResponse,
     RefineRequest,
     TripDetail,
     TripRequest,
@@ -104,6 +106,26 @@ def refine_trip(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/api/trips/{trip_id}/place-qa", response_model=PlaceQuestionResponse)
+async def ask_place_question(
+    trip_id: str,
+    body: PlaceQuestionRequest,
+    x_deepseek_api_key: Optional[str] = Header(default=None, alias="X-DeepSeek-API-Key"),
+):
+    """针对某一站地点的只读咨询：只回答细节，不修改行程、不生成版本。
+
+    与 `/refine` 完全解耦；问答记录写入独立的 place_qa_messages 表。
+    """
+    try:
+        return await orchestrator.ask_place_question(trip_id, body, x_deepseek_api_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"地点咨询暂时不可用：{exc}")
 
 
 @app.post("/api/trips/{trip_id}/rollback/{version_num}")
