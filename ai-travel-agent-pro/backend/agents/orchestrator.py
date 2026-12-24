@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 from uuid import uuid4
 
-from agents.critic import evaluate_itinerary
+import config
+import services.image_resolver as image_resolver
+from agents.critic import build_fast_pass_critique, evaluate_itinerary, run_rule_checks
 from agents.llm_client import create_deepseek_client
 from agents.memory_extractor import extract_candidate_memories
 from agents.planner import generate_draft_itinerary, refine_itinerary, revise_itinerary
@@ -25,9 +28,90 @@ from schemas import (
 from services.geo_resolver import enrich_itinerary_coords
 from services.image_resolver import enrich_itinerary_images
 
+# 后台配图预热等待超时（秒）
+PREHEAT_WAIT_TIMEOUT = 3.0
+
 
 def _sse(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def _invoke_enrich_images(itinerary: ItineraryData) -> Any:
+    result = enrich_itinerary_images(itinerary)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _preheat_images_safe(itinerary: ItineraryData) -> None:
+    try:
+        await _invoke_enrich_images(itinerary)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None
+
+
+def _spawn_preheat_task(tasks: List[asyncio.Task], itinerary: ItineraryData) -> Optional[asyncio.Task]:
+    try:
+        task = asyncio.create_task(_preheat_images_safe(itinerary))
+    except Exception:
+        return None
+    tasks.append(task)
+    return task
+
+
+async def _wait_preheat_tasks(tasks: List[asyncio.Task], timeout: float = PREHEAT_WAIT_TIMEOUT) -> None:
+    if not tasks:
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    for task in tasks:
+        if task is None:
+            continue
+        if task.done():
+            try:
+                task.result()
+            except (asyncio.CancelledError, Exception):
+                pass
+            continue
+        remaining = max(0.0, deadline - loop.time())
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait_for(task, timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            # 预热超时直接放弃后续等待，交由主流程补齐或 finally 安全取消
+            continue
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+        except Exception:
+            pass
+    # 超时未完成的预热任务统一安全取消，避免与主流程重复请求或并发写缓存
+    for task in tasks:
+        if task is not None and not task.done():
+            task.cancel()
+    for task in tasks:
+        if task is None or task.done():
+            continue
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+async def _cancel_preheat_tasks(tasks: List[asyncio.Task]) -> None:
+    for task in tasks:
+        if task is not None and not task.done():
+            task.cancel()
+    for task in tasks:
+        if task is None or task.done():
+            continue
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 def _memory_summary(profile: Any) -> str:
@@ -44,7 +128,8 @@ def _memory_summary(profile: Any) -> str:
 
 
 async def generate_trip_stream(req: TripRequest, api_key: Optional[str] = None) -> AsyncIterator[str]:
-    """POST /api/trips/generate 的 SSE 事件流：step → sources → draft → critique → final / error。"""
+    """POST /api/trips/generate 的 SSE 事件流：step → sources → draft → critique/revise → final / error。"""
+    preheat_tasks: List[asyncio.Task] = []
     try:
         yield _sse(
             "step",
@@ -76,6 +161,16 @@ async def generate_trip_stream(req: TripRequest, api_key: Optional[str] = None) 
                 "message": f"[Researcher] 调用 deepseek_web_search 执行四维定向调研：{req.destination}（{req.num_days}天）...",
             },
         )
+        # Researcher 运行期间：若目的地封面尚未命中预置图/缓存，顺手异步预热封面缓存
+        try:
+            if not image_resolver.is_cover_cached(req.destination):
+                cover_probe = ItineraryData(
+                    destination=req.destination,
+                    cover_image_query=req.destination,
+                )
+                _spawn_preheat_task(preheat_tasks, cover_probe)
+        except Exception:
+            pass
         try:
             research_summary, sources = await asyncio.to_thread(run_researcher, client, req, profile)
         except Exception as exc:
@@ -112,6 +207,12 @@ async def generate_trip_stream(req: TripRequest, api_key: Optional[str] = None) 
             {"step": "planning", "status": "done", "message": "[Planner] v1 初稿生成完毕，Pydantic 强类型校验通过。"},
         )
 
+        # 初稿就绪后立即在后台预热配图缓存（传深拷贝副本，绝不污染主流程行程对象）
+        try:
+            _spawn_preheat_task(preheat_tasks, draft.model_copy(deep=True))
+        except Exception:
+            pass
+
         # Planner 初稿生成后、Critic 评审前：解析景点坐标并计算每日直线跨度
         yield _sse(
             "step",
@@ -147,7 +248,18 @@ async def generate_trip_stream(req: TripRequest, api_key: Optional[str] = None) 
                         "message": f"[Critic Round {round_num}] 执行 Python 规则硬校验 + 四维语义打分...",
                     },
                 )
-                report = await asyncio.to_thread(evaluate_itinerary, client, final, req, profile, round_num)
+                report: Optional[CritiqueReport] = None
+                if round_num >= 2 and config.SKIP_ROUND2_CRITIC_LLM:
+                    # Round 2 修正并完成地理编码后：确定性规则 + 地理距离硬校验通过即快速收敛，不再调用 Critic LLM
+                    try:
+                        rule_violations = run_rule_checks(final, req)
+                    except Exception:
+                        rule_violations = ["规则硬校验执行异常"]
+                    if not rule_violations:
+                        round1_report = critiques[0] if critiques else None
+                        report = build_fast_pass_critique(round1_report, rule_violations)
+                if report is None:
+                    report = await asyncio.to_thread(evaluate_itinerary, client, final, req, profile, round_num)
                 critiques.append(report)
                 yield _sse("critique", {"report": report.model_dump()})
 
@@ -238,6 +350,8 @@ async def generate_trip_stream(req: TripRequest, api_key: Optional[str] = None) 
                         "message": "[GeoResolver] 已完成修正稿坐标解析与每日路线跨度计算。",
                     },
                 )
+                # 推送修正稿，供前端无刷新更新行程卡片与 KPI
+                yield _sse("revise", {"itinerary": final.model_dump()})
                 round_num += 1
         except Exception as exc:
             yield _sse("error", {"message": f"反思评审/修正失败：{exc}"})
@@ -251,8 +365,12 @@ async def generate_trip_stream(req: TripRequest, api_key: Optional[str] = None) 
                 "message": "[ImageResolver] 正在为行程封面与核心活动匹配实景配图...",
             },
         )
+        # 等待后台配图预热收尾（短超时、忽略异常），再对最终定稿做增量配图回填
+        await _wait_preheat_tasks(preheat_tasks)
         try:
-            final = await enrich_itinerary_images(final)
+            enriched = await _invoke_enrich_images(final)
+            if isinstance(enriched, ItineraryData):
+                final = enriched
         except Exception:
             pass
         activity_count = sum(len(d.activities) for d in final.days)
@@ -320,6 +438,9 @@ async def generate_trip_stream(req: TripRequest, api_key: Optional[str] = None) 
             return
     except Exception as exc:  # pragma: no cover - 兜底防止流异常中断
         yield _sse("error", {"message": f"生成流程异常：{exc}"})
+    finally:
+        # 流程提前报错或客户端断开时，安全取消未完成的预热任务，避免后台任务泄漏/SQLite 写入冲突
+        await _cancel_preheat_tasks(preheat_tasks)
 
 
 async def refine_trip_stream(

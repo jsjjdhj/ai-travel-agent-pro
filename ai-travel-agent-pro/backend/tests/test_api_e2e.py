@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -30,6 +31,7 @@ from schemas import (
     ItineraryData,
     ResearchSource,
     SuggestedMemory,
+    TripRequest,
 )
 
 
@@ -275,3 +277,261 @@ def test_tc05_missing_api_key_graceful_sse_error(client: TestClient, monkeypatch
     events = dict(_parse_sse_events(resp.text))
     assert "error" in events
     assert "API Key" in events["error"]["message"]
+
+
+def _fast_pass_fixture(client: TestClient, monkeypatch):
+    """构造 Round 1 预算超支 -> Round 2 修正后硬校验通过的确定性场景。"""
+    draft_overbudget = ItineraryData(
+        trip_title="大理 2 日洱海慢生活",
+        destination="大理",
+        start_date="2026-12-20",
+        num_days=2,
+        budget_limit=2000,
+        estimated_total_cost=2600,
+        cover_image_query="Dali Erhai Lake",
+        budget_breakdown=BudgetBreakdown(accommodation=1200, dining=800, tickets_and_activities=300, local_transport=300),
+        days=[
+            DayPlan(
+                day=1, date="2026-12-20", theme="古城漫步", daily_cost=1300,
+                activities=[Activity(time_slot="09:30 - 12:00", name="崇圣寺三塔", district="大理市", category="culture", estimated_cost=75)],
+                accommodation=Accommodation(name="豪华海景房", area="双廊", estimated_cost=600),
+            ),
+            DayPlan(
+                day=2, date="2026-12-21", theme="环海骑行", daily_cost=1300,
+                activities=[Activity(time_slot="10:00 - 13:00", name="喜洲古镇", district="喜洲", category="sightseeing", estimated_cost=40)],
+            ),
+        ],
+    )
+    revised_ok = draft_overbudget.model_copy(
+        update={
+            "estimated_total_cost": 1820,
+            "budget_breakdown": BudgetBreakdown(
+                accommodation=800, dining=520, tickets_and_activities=260, local_transport=240
+            ),
+        }
+    )
+    monkeypatch.setattr(orch, "create_deepseek_client", lambda api_key=None: object())
+    monkeypatch.setattr(
+        orch,
+        "run_researcher",
+        lambda c, r, p: ("大理冬季阳光充足，三塔门票75元。", [ResearchSource(title="大理文旅", url="https://example.com/dali")]),
+    )
+    monkeypatch.setattr(orch, "generate_draft_itinerary", lambda c, r, p, n: draft_overbudget)
+    monkeypatch.setattr(orch, "revise_itinerary", lambda c, r, p, cur, cr: revised_ok)
+
+    async def _identity_coords(itin):
+        return itin
+
+    async def _identity_images(itin):
+        return itin
+
+    monkeypatch.setattr(orch, "enrich_itinerary_coords", _identity_coords)
+    monkeypatch.setattr(orch, "enrich_itinerary_images", _identity_images)
+    return draft_overbudget, revised_ok
+
+
+def test_skip_round2_critic_llm_fast_converges_with_two_round_history(client: TestClient, monkeypatch):
+    """开启 SKIP_ROUND2_CRITIC_LLM=True 且 Round 2 硬校验通过：Critic LLM 只调用 1 次，反思仍保留 2 轮。"""
+    draft, revised = _fast_pass_fixture(client, monkeypatch)
+    monkeypatch.setattr(orch.config, "SKIP_ROUND2_CRITIC_LLM", True)
+    eval_calls: List[int] = []
+
+    def _fake_eval(c, itin, r, p, round_num):
+        eval_calls.append(round_num)
+        if round_num == 1:
+            return CritiqueReport(
+                round=1,
+                rule_check_passed=False,
+                rule_violations=["预算超支"],
+                scores=CritiqueScores(route_efficiency=8, pacing_balance=8, preference_match=7, practicality=8),
+                overall_score=7.8,
+                issues=["超出预算上限 2000 元"],
+                revision_instructions="降低住宿档次",
+                passed=False,
+            )
+        # 若被调用说明没有走快速收敛分支
+        return CritiqueReport(round=2, rule_check_passed=True, passed=True, overall_score=9.2)
+
+    monkeypatch.setattr(orch, "evaluate_itinerary", _fake_eval)
+
+    resp = client.post(
+        "/api/trips/generate",
+        json={
+            "destination": "大理",
+            "start_date": "2026-12-20",
+            "num_days": 2,
+            "budget_limit": 2000,
+            "travelers": "情侣",
+            "pace": "悠闲",
+        },
+        headers={"X-DeepSeek-API-Key": "sk-mock-key"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse_events(resp.text)
+    event_names = [e[0] for e in events]
+    assert event_names.count("draft") == 1
+    assert event_names.count("revise") == 1
+    assert event_names.count("critique") == 2
+    assert "final" in event_names
+    assert eval_calls == [1]
+
+    critiques = [payload["report"] for name, payload in events if name == "critique"]
+    assert [c["round"] for c in critiques] == [1, 2]
+    fast_report = critiques[1]
+    assert fast_report["rule_check_passed"] is True
+    assert fast_report["rule_violations"] == []
+    assert fast_report["issues"] == []
+    assert fast_report["passed"] is True
+    assert 1.0 <= fast_report["overall_score"] <= 10.0
+    assert fast_report["overall_score"] > critiques[0]["overall_score"]
+    for key in ("route_efficiency", "pacing_balance", "preference_match", "practicality"):
+        assert 1.0 <= fast_report["scores"][key] <= 10.0
+    assert "快速收敛" in fast_report["revision_instructions"]
+
+    final_payload = dict(events)["final"]
+    trip_id = final_payload["trip_id"]
+    detail = client.get(f"/api/trips/{trip_id}").json()
+    assert len(detail["critique_logs"]) == 2
+    assert detail["critique_logs"][-1]["round"] == 2
+    assert detail["critique_logs"][-1]["passed"] is True
+    assert detail["itinerary"]["estimated_total_cost"] == revised.estimated_total_cost
+
+
+def test_preheat_uses_deep_copy_and_does_not_pollute_main_itinerary(tmp_path, monkeypatch):
+    """后台配图预热必须使用初稿深拷贝副本，绝不修改主流程行程对象。"""
+    test_db = Database(tmp_path / "preheat_test.db")
+    monkeypatch.setattr(orch, "db", test_db)
+    monkeypatch.setattr(orch.config, "SKIP_ROUND2_CRITIC_LLM", True)
+
+    draft = ItineraryData(
+        trip_title="大理 2 日洱海慢生活",
+        destination="大理",
+        start_date="2026-12-20",
+        num_days=2,
+        budget_limit=2000,
+        estimated_total_cost=2600,
+        days=[
+            DayPlan(
+                day=1, date="2026-12-20", theme="古城漫步", daily_cost=1300,
+                activities=[Activity(time_slot="09:30 - 12:00", name="崇圣寺三塔", district="大理市", category="culture")],
+            ),
+            DayPlan(
+                day=2, date="2026-12-21", theme="环海骑行", daily_cost=1300,
+                activities=[Activity(time_slot="10:00 - 13:00", name="喜洲古镇", district="喜洲", category="sightseeing")],
+            ),
+        ],
+    )
+    revised = draft.model_copy(update={"estimated_total_cost": 1820})
+
+    monkeypatch.setattr(orch, "create_deepseek_client", lambda api_key=None: object())
+    monkeypatch.setattr(orch, "run_researcher", lambda c, r, p: ("调研摘要", []))
+    monkeypatch.setattr(orch, "generate_draft_itinerary", lambda c, r, p, n: draft)
+    monkeypatch.setattr(orch, "revise_itinerary", lambda c, r, p, cur, cr: revised)
+
+    async def _identity_coords(itin):
+        return itin
+
+    monkeypatch.setattr(orch, "enrich_itinerary_coords", _identity_coords)
+
+    preheat_args = []
+
+    async def _fake_images(itin):
+        await asyncio.sleep(0.02)
+        if itin is not draft and itin is not revised and itin.days:
+            preheat_args.append(itin)
+            itin.trip_title = "被预热污染"
+            itin.estimated_total_cost = 99999
+            for d in itin.days:
+                for a in d.activities:
+                    a.image_url = "/polluted.jpg"
+        return itin
+
+    monkeypatch.setattr(orch, "enrich_itinerary_images", _fake_images)
+
+    def _fake_eval(c, itin, r, p, round_num):
+        if round_num == 1:
+            return CritiqueReport(
+                round=1,
+                rule_check_passed=False,
+                rule_violations=["预算超支"],
+                scores=CritiqueScores(),
+                overall_score=7.8,
+                issues=["预算超支"],
+                revision_instructions="降低预算",
+                passed=False,
+            )
+        return CritiqueReport(round=2, passed=True, rule_check_passed=True)
+
+    monkeypatch.setattr(orch, "evaluate_itinerary", _fake_eval)
+
+    req = TripRequest(destination="大理", start_date="2026-12-20", num_days=2, budget_limit=2000, pace="悠闲")
+
+    async def _run():
+        chunks = []
+        async for chunk in orch.generate_trip_stream(req):
+            chunks.append(chunk)
+        return "".join(chunks)
+
+    raw = asyncio.run(_run())
+    events = _parse_sse_events(raw)
+    final_payload = dict(events)["final"]
+    final_itin = final_payload["trip"]["itinerary"]
+    assert draft.trip_title == "大理 2 日洱海慢生活"
+    assert draft.estimated_total_cost == 2600
+    assert preheat_args and all(arg is not draft for arg in preheat_args)
+    assert final_itin["trip_title"] == "大理 2 日洱海慢生活"
+    assert final_itin["estimated_total_cost"] == 1820
+    assert all(not a.get("image_url") for d in final_itin["days"] for a in d["activities"])
+
+
+def test_preheat_tasks_are_cancelled_on_stream_error(tmp_path, monkeypatch):
+    """流程提前报错时，未完成的预热任务必须被取消且不泄漏。"""
+    test_db = Database(tmp_path / "preheat_leak_test.db")
+    monkeypatch.setattr(orch, "db", test_db)
+    monkeypatch.setattr(orch.config, "SKIP_ROUND2_CRITIC_LLM", True)
+
+    draft = ItineraryData(
+        trip_title="大理 1 日",
+        destination="大理",
+        start_date="2026-12-20",
+        num_days=1,
+        budget_limit=2000,
+        estimated_total_cost=1500,
+        days=[
+            DayPlan(
+                day=1, date="2026-12-20", theme="漫步", daily_cost=1500,
+                activities=[Activity(time_slot="09:30 - 12:00", name="崇圣寺三塔", district="大理市")],
+            )
+        ],
+    )
+    monkeypatch.setattr(orch, "create_deepseek_client", lambda api_key=None: object())
+    monkeypatch.setattr(orch, "run_researcher", lambda c, r, p: ("调研摘要", []))
+    monkeypatch.setattr(orch, "generate_draft_itinerary", lambda c, r, p, n: draft)
+
+    async def _identity_coords(itin):
+        return itin
+
+    async def _hang_images(itin):
+        await asyncio.sleep(30)
+
+    def _boom_eval(c, itin, r, p, round_num):
+        raise RuntimeError("critic boom")
+
+    monkeypatch.setattr(orch, "enrich_itinerary_coords", _identity_coords)
+    monkeypatch.setattr(orch, "enrich_itinerary_images", _hang_images)
+    monkeypatch.setattr(orch, "evaluate_itinerary", _boom_eval)
+
+    req = TripRequest(destination="大理", start_date="2026-12-20", num_days=1, budget_limit=2000)
+
+    async def _run():
+        chunks = []
+        async for chunk in orch.generate_trip_stream(req):
+            chunks.append(chunk)
+        await asyncio.sleep(0)
+        pending = [t for t in asyncio.all_tasks() if not t.done() and t is not asyncio.current_task()]
+        return "".join(chunks), pending
+
+    raw, pending = asyncio.run(_run())
+    events = dict(_parse_sse_events(raw))
+    assert "error" in events
+    assert pending == []

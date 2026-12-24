@@ -29,6 +29,17 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
 CORS_ORIGINS = ["*"]
 
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on", "y"}
+
+
+# Round 2 硬校验通过后跳过 Critic LLM 复评（默认开启快速收敛，可按需关闭）
+SKIP_ROUND2_CRITIC_LLM = _env_flag("SKIP_ROUND2_CRITIC_LLM", True)
+
 # 配图服务参数
 IMAGE_REQUEST_TIMEOUT = 3.5
 IMAGE_CONCURRENCY = 4

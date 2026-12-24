@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -92,7 +93,7 @@ _PER_IMAGE_TIMEOUT = 10.0
 _TOTAL_BUDGET_SECONDS = 15.0
 _BREAKER_THRESHOLD = 4
 _HTTP_MAX_RETRIES = 2
-_API_CONCURRENCY = 1
+_API_CONCURRENCY = 3
 _WIKI_LIMIT = 5
 _COMMONS_LIMIT = 12
 _THUMB_SIZE = 1200
@@ -303,6 +304,20 @@ def _cache_lookup(key: str) -> Optional[str]:
     if local and (config.IMG_CACHE_DIR / local).exists():
         return f"/static/img_cache/{local}"
     return image_url or None
+
+
+def is_cover_cached(destination: str, cover_query: str = "") -> bool:
+    """判断目的地封面是否已命中预置图或本地/远端持久化缓存（无需再发起网络请求）。"""
+    dest = (destination or "").strip()
+    if not dest:
+        return True
+    if _match_destination_cover(dest):
+        return True
+    ladder = _build_cover_query_ladder(cover_query or dest, dest)
+    if not ladder:
+        return False
+    key = f"cover:{_normalize_cache_query(ladder[0])}"
+    return bool(_cache_lookup(key))
 
 
 # ----------------------------------------------------------------- 候选图打分
@@ -578,6 +593,40 @@ async def _search_candidates(
     return candidates
 
 
+_WIKIMEDIA_THUMB_HOST = "thumb.wikimedia.org"
+_WIKIMEDIA_UPLOAD_HOST = "upload.wikimedia.org"
+_WIKIMEDIA_THUMB_WIDTH = 1280  # Wikimedia 缩略图标准宽度档位，避免非常规尺寸返回 400
+_WIKIMEDIA_DIRECT_FILE_RE = re.compile(r"^/wikipedia/commons/([0-9a-fA-F])/([0-9a-fA-F]{2})/([^/]+)$")
+
+
+def _build_thumbnail_url(url: str) -> str:
+    """优先走 Wikimedia 缩略图 CDN（thumb.wikimedia.org），减小下载体积并规避原图域名限流。"""
+    try:
+        parts = urlsplit(url)
+    except Exception:
+        return url
+    host = (parts.netloc or "").lower()
+    if host not in (_WIKIMEDIA_UPLOAD_HOST, _WIKIMEDIA_THUMB_HOST):
+        return url
+    path = parts.path or ""
+    scheme = parts.scheme or "https"
+    if host == _WIKIMEDIA_THUMB_HOST:
+        return url
+    if "/thumb/" in path:
+        return urlunsplit((scheme, _WIKIMEDIA_THUMB_HOST, path, parts.query, ""))
+    match = _WIKIMEDIA_DIRECT_FILE_RE.match(path)
+    if not match:
+        return url
+    filename = match.group(3)
+    if not _IMAGE_EXT_RE.search(filename) or filename.lower().endswith((".svg", ".gif")):
+        return url
+    thumb_path = (
+        f"/wikipedia/commons/thumb/{match.group(1)}/{match.group(2)}/{filename}/"
+        f"{_WIKIMEDIA_THUMB_WIDTH}px-{filename}"
+    )
+    return urlunsplit((scheme, _WIKIMEDIA_THUMB_HOST, thumb_path, parts.query, ""))
+
+
 async def _download_to_cache(client: httpx.AsyncClient, source_url: str) -> Optional[str]:
     name_hash = hashlib.sha1(source_url.encode("utf-8")).hexdigest()
     lowered = source_url.split("?", 1)[0].lower()
@@ -591,7 +640,8 @@ async def _download_to_cache(client: httpx.AsyncClient, source_url: str) -> Opti
     target = config.IMG_CACHE_DIR / filename
     if target.exists() and target.stat().st_size > 0:
         return f"/static/img_cache/{filename}"
-    resp = await _http_get_with_retry(client, source_url)
+    fetch_url = _build_thumbnail_url(source_url)
+    resp = await _http_get_with_retry(client, fetch_url)
     if resp.status_code != 200 or not resp.content:
         return None
     content_type = (resp.headers.get("content-type") or "").lower()

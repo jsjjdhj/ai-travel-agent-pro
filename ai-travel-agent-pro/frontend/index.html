@@ -76,6 +76,15 @@
       animation: popHighlight 0.7s ease-out;
     }
 
+    /* 生成态顶部状态条的进度流光 */
+    @keyframes statusProgressSlide {
+      0% { transform: translateX(-120%); }
+      100% { transform: translateX(320%); }
+    }
+    .status-progress-slide {
+      animation: statusProgressSlide 1.35s linear infinite;
+    }
+
     /* 打字机加载点 */
     @keyframes bounceDot {
       0%, 80%, 100% { transform: scale(0); opacity: 0.4; }
@@ -1447,6 +1456,21 @@
         </div>
       </div>
 
+      <!-- 生成态高辨识度非阻塞状态条（初稿就绪后挂载，不遮挡看板阅读） -->
+      <div id="generation-status-bar" class="hidden relative overflow-hidden mx-4 sm:mx-6 mt-3 shrink-0 rounded-2xl bg-gradient-to-r from-teal-700 via-teal-600 to-emerald-600 text-white px-4 py-2.5 flex items-center gap-3 shadow-lg shadow-teal-900/20 ring-1 ring-teal-500/30 no-print" role="status" aria-live="polite">
+        <span class="w-8 h-8 rounded-xl bg-white/15 border border-white/20 inline-flex items-center justify-center shrink-0">
+          <svg class="lucide-icon shrink-0 w-4 h-4 animate-spin" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+        </span>
+        <div class="min-w-0 flex-1 flex items-center gap-2.5">
+          <span class="px-2 py-0.5 rounded-full bg-white/20 border border-white/25 text-[10px] font-bold tracking-wide shrink-0">AI 优化中</span>
+          <span id="generation-status-text" class="text-xs sm:text-[13px] font-bold leading-snug truncate drop-shadow-sm">初稿已就绪 · 正在校验地理路线与 AI 反思优化…</span>
+        </div>
+        <button id="generation-return-draft-btn" type="button" onclick="returnToDraftPreview()" class="hidden shrink-0 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 border border-white/30 text-[11px] font-semibold transition-colors">返回初稿</button>
+        <span class="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 bg-white/15 overflow-hidden" aria-hidden="true">
+          <span class="block h-full w-1/3 rounded-full bg-white/80 status-progress-slide"></span>
+        </span>
+      </div>
+
       <!-- 中间画布滚动内容区 -->
       <div id="center-scroll-area" class="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
 
@@ -2522,6 +2546,8 @@
       pendingDeleteTripId: null,
       isRefining: false,
       isGenerating: false,
+      isFinalizing: false, // draft 已渲染、final 未落盘之间的临时只读/锁定态
+      previewTrip: null,   // 生成态渐进展示用的临时行程（不写入历史行程列表）
       // 流式输出展示状态（支持真实 SSE token 流 + 完整回复逐字平滑流式渲染）
       streaming: {
         active: false,
@@ -2581,26 +2607,34 @@
         await sleep(1050);
         onEvent({ type: 'step', stepIndex: 1, status: 'done', log: `[Researcher] 检索完成！提取 4 条权威来源（开放时间/人均餐饮/住宿片区/气候避坑）` });
 
+        const overBudget = Math.round(budget * 1.12);
+        const finalCost = Math.round(budget * 0.91);
+        // 提前构建初稿与修正稿，支持渐进式渲染
+        const newTrip = buildDynamicTripRecord(formData, overBudget, finalCost);
+        onEvent({ type: 'sources', sources: newTrip.research_sources });
+
         onEvent({ type: 'step', stepIndex: 2, status: 'running', log: `[Planner] 正在按 JSON Schema 生成结构化行程初稿 (v1)...` });
         await sleep(950);
         onEvent({ type: 'step', stepIndex: 2, status: 'done', log: `[Planner] v1 初稿生成完毕，Pydantic 强类型校验通过。` });
+        onEvent({ type: 'draft', itinerary: newTrip.versions[0].itinerary });
+        await sleep(650);
 
         onEvent({ type: 'step', stepIndex: 3, status: 'running', log: `[Critic Round 1] 执行 Python 规则硬校验 + 四维语义打分...` });
         await sleep(1000);
-        const overBudget = Math.round(budget * 1.12);
+        onEvent({ type: 'critique', report: newTrip.versions[0].critique_logs[0] });
         onEvent({ type: 'step', stepIndex: 3, status: 'warn', log: `[Critic Round 1] 发现问题：预估花费 ¥${overBudget} 超出上限 ¥${budget}；均分 7.6/10，触发定向修正！` });
 
         onEvent({ type: 'step', stepIndex: 4, status: 'running', log: `[Planner Round 2] 收到 Critic 修改指令，正在优化交通顺路度与预算结构...` });
         await sleep(1050);
-        const finalCost = Math.round(budget * 0.91);
+        onEvent({ type: 'critique', report: newTrip.versions[1].critique_logs[1] });
         onEvent({ type: 'step', stepIndex: 4, status: 'done', log: `[Critic Round 2] 复评通过！规则校验 100% 达标，总预算 ¥${finalCost}，综合评分 9.2/10` });
+        onEvent({ type: 'revise', itinerary: newTrip.versions[1].itinerary });
+        await sleep(500);
 
         onEvent({ type: 'step', stepIndex: 5, status: 'running', log: `[Storage] 写入 SQLite (trips & itinerary_versions) 并渲染看板...` });
         await sleep(500);
-
-        // 动态构建一份逼真的多日结构化行程 JSON
-        const newTrip = buildDynamicTripRecord(formData, overBudget, finalCost);
         onEvent({ type: 'step', stepIndex: 5, status: 'done', log: `[SSE] 流式生成完成，trip_id=${newTrip.id}` });
+        onEvent({ type: 'final', trip: newTrip });
         await sleep(350);
         return newTrip;
       },
@@ -2768,37 +2802,45 @@
       const reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
-      const dispatchBlock = (block) => {
-        let eventName = 'message';
-        const dataLines = [];
-        block.split(/\r?\n/).forEach(line => {
-          if (line.startsWith('event:')) eventName = line.slice(6).trim();
-          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-        });
-        if (!dataLines.length) return;
-        const raw = dataLines.join('\n');
+      let currentEvent = 'message';
+      let dataLines = [];
+      const flushEvent = () => {
+        const eventName = currentEvent || 'message';
+        const lines = dataLines;
+        currentEvent = 'message';
+        dataLines = [];
+        if (!lines.length) return;
+        const raw = lines.join('\n');
         let payload;
         try { payload = JSON.parse(raw); } catch (e) { payload = { raw }; }
         onEvent(eventName, payload);
+      };
+      const processLine = (line) => {
+        if (line === '') { flushEvent(); return; }
+        if (line.startsWith(':')) return; // SSE 注释/心跳
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim() || 'message';
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).replace(/^ /, ''));
+        }
       };
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buffer.indexOf('\n\n')) !== -1) {
-          const block = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          dispatchBlock(block);
-        }
-        while ((idx = buffer.indexOf('\r\n\r\n')) !== -1) {
-          const block = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 4);
-          dispatchBlock(block);
+        let nl;
+        while ((nl = buffer.search(/\r?\n/)) !== -1) {
+          const line = buffer.slice(0, nl);
+          const sepMatch = buffer.slice(nl).match(/^\r?\n/);
+          buffer = buffer.slice(nl + (sepMatch ? sepMatch[0].length : 1));
+          processLine(line);
         }
       }
       buffer += decoder.decode();
-      if (buffer.trim()) dispatchBlock(buffer);
+      if (buffer) {
+        buffer.split(/\r?\n/).forEach(processLine);
+      }
+      flushEvent();
     }
 
     const BACKEND_CATEGORY_MAP = {
@@ -3137,6 +3179,7 @@
               else if (event === 'sources') handlers.onSources && handlers.onSources(data.sources || []);
               else if (event === 'draft') handlers.onDraft && handlers.onDraft(data.itinerary);
               else if (event === 'critique') handlers.onCritique && handlers.onCritique(data.report);
+              else if (event === 'revise') handlers.onRevise && handlers.onRevise(data.itinerary);
               else if (event === 'final') {
                 handlers.onFinal && handlers.onFinal(data);
                 if (!settled) { settled = true; resolve(data); }
@@ -3385,7 +3428,19 @@
     /*************************************************************************
      * 5. 辅助 Getter 与通用 UI 工具
      *************************************************************************/
+    const PREVIEW_TRIP_ID = '__draft_preview__';
+
+    function isViewingDraftPreview() {
+      return !!state.previewTrip && state.activeTripId === PREVIEW_TRIP_ID;
+    }
+
+    // 仅当用户正在查看尚未落盘的草稿预览时锁定写操作；切换到历史行程后仍可正常浏览/微调
+    function isPreviewInteractionLocked() {
+      return !!state.isFinalizing && isViewingDraftPreview();
+    }
+
     function getActiveTrip() {
+      if (isViewingDraftPreview()) return state.previewTrip;
       return state.trips.find(t => t.id === state.activeTripId) || state.trips[0];
     }
 
@@ -3393,6 +3448,165 @@
       const trip = getActiveTrip();
       const targetNum = state.viewingVersionNum ?? trip.current_version;
       return trip.versions.find(v => v.version_num === targetNum) || trip.versions[trip.versions.length - 1];
+    }
+
+    // ===== 生成态渐进式预览与高辨识度状态条 =====
+    function updateGenerationReturnButton() {
+      const btn = document.getElementById('generation-return-draft-btn');
+      if (!btn) return;
+      const show = !!state.previewTrip && !!state.isFinalizing && state.activeTripId !== PREVIEW_TRIP_ID;
+      btn.classList.toggle('hidden', !show);
+    }
+
+    function showGenerationStatus(message) {
+      const bar = document.getElementById('generation-status-bar');
+      const textEl = document.getElementById('generation-status-text');
+      if (textEl && message) textEl.textContent = message;
+      if (bar) bar.classList.remove('hidden');
+      updateGenerationReturnButton();
+    }
+
+    function hideGenerationStatus() {
+      const bar = document.getElementById('generation-status-bar');
+      if (bar) bar.classList.add('hidden');
+      updateGenerationReturnButton();
+    }
+
+    function generationStatusTextForStep(data) {
+      const step = String((data && data.step) || '');
+      const status = String((data && data.status) || 'running');
+      const map = {
+        geocoding: status === 'running'
+          ? '正在校验地理路线与 Haversine 距离…'
+          : null,
+        critiquing: status === 'running'
+          ? 'AI 正在执行规则与四维语义反思评审…'
+          : (status === 'warn' ? '发现可优化项，正在准备第 2 轮定向修正…' : null),
+        revising: status === 'running'
+          ? 'AI 正在执行第 2 轮路线与预算优化…'
+          : '路线与预算优化已完成，正在匹配实景配图…',
+        enriching_images: status === 'running'
+          ? '已完成第 2 轮路线与预算优化，正在匹配实景配图…'
+          : '实景配图匹配完成，正在保存行程版本…',
+        saving: status === 'running'
+          ? '正在保存行程与版本栈，即将完成…'
+          : '行程已保存，即将呈现完整看板…'
+      };
+      return Object.prototype.hasOwnProperty.call(map, step) ? map[step] : null;
+    }
+
+    function updateFinalizingControls() {
+      const finalizing = !!state.isFinalizing;
+      const locked = isPreviewInteractionLocked();
+      document.body.classList.toggle('is-finalizing-trip', finalizing);
+      const lockTip = '行程优化中，完成后可微调或导出';
+      document.querySelectorAll('#version-dropdown-wrapper > button, #export-dropdown-wrapper > button, #export-dropdown button').forEach(btn => {
+        if (!btn.dataset.originalTitle) btn.dataset.originalTitle = btn.getAttribute('title') || '';
+        btn.disabled = locked;
+        btn.title = locked ? lockTip : (btn.dataset.originalTitle || '');
+        btn.classList.toggle('opacity-50', locked);
+        btn.classList.toggle('cursor-not-allowed', locked);
+      });
+      if (locked) {
+        document.getElementById('version-dropdown')?.classList.add('hidden');
+        document.getElementById('export-dropdown')?.classList.add('hidden');
+      }
+      updateGenerationReturnButton();
+    }
+
+    function enterDraftPreview(itinerary, formData, sources) {
+      if (!itinerary) return;
+      const mapped = normalizeItinerary(itinerary);
+      const nowStr = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+      const dest = mapped.destination || (formData && formData.destination) || '';
+      const previewTrip = {
+        id: PREVIEW_TRIP_ID,
+        title: mapped.trip_title,
+        destination: dest,
+        cover_image: mapped.cover_image || '',
+        start_date: mapped.start_date || (formData && formData.start_date) || '',
+        num_days: mapped.num_days || parseInt(formData && formData.num_days, 10) || mapped.days.length || 1,
+        budget_limit: mapped.budget_limit || parseFloat(formData && formData.budget_limit) || 0,
+        travelers: (formData && formData.travelers) || '朋友',
+        pace: (formData && formData.pace) || '适中',
+        interests: Array.isArray(formData && formData.interests) ? [...formData.interests] : [],
+        current_version: 1,
+        created_at: `今天 ${nowStr}`,
+        research_sources: normalizeSources(sources || []),
+        versions: [{
+          version_num: 1,
+          created_at: `今天 ${nowStr}`,
+          change_summary: '初稿已就绪（正在校验与反思优化）',
+          modified_activity_keys: [],
+          critique_logs: [],
+          itinerary: mapped
+        }],
+        chat_messages: [],
+        place_qa_messages: []
+      };
+      state.previewTrip = previewTrip;
+      state.activeTripId = PREVIEW_TRIP_ID;
+      state.viewingVersionNum = null;
+      state.activeTab = 'timeline';
+      state.selectedDayFilter = 'all';
+      state.routeDayFilter = 'all';
+      state.weatherExpanded = false;
+      state.isFinalizing = true;
+      // 收起阻塞画布的全屏进度遮罩，并解锁左侧历史行程列表供用户随时切换浏览
+      document.getElementById('sse-progress-overlay')?.classList.add('hidden');
+      document.body.classList.remove('is-generating-trip');
+      showGenerationStatus('初稿已就绪 · 正在校验地理路线与 AI 反思优化…');
+      updateFinalizingControls();
+      renderSidebar();
+      renderCenterWorkbench();
+      renderChatPanel();
+      const scroller = document.getElementById('center-scroll-area');
+      if (scroller) scroller.scrollTop = 0;
+    }
+
+    function applyPreviewCritique(report) {
+      if (!state.previewTrip || !report) return;
+      const normalized = normalizeCritique(report);
+      const ver = state.previewTrip.versions[state.previewTrip.versions.length - 1];
+      const idx = ver.critique_logs.findIndex(c => Number(c.round) === Number(normalized.round));
+      if (idx >= 0) ver.critique_logs[idx] = normalized;
+      else ver.critique_logs.push(normalized);
+      if (isViewingDraftPreview()) renderCenterWorkbench();
+      else renderSidebar();
+      if (state.isFinalizing) {
+        showGenerationStatus(
+          `第 ${normalized.round || 1} 轮反思评分 ${normalized.overall_score.toFixed(1)}/10 · ${normalized.passed ? '评审通过' : '触发定向修正'}…`
+        );
+      }
+    }
+
+    function applyPreviewRevise(itinerary) {
+      if (!state.previewTrip || !itinerary) return;
+      const mapped = normalizeItinerary(itinerary);
+      const ver = state.previewTrip.versions[state.previewTrip.versions.length - 1];
+      ver.itinerary = mapped;
+      state.previewTrip.title = mapped.trip_title || state.previewTrip.title;
+      state.previewTrip.destination = mapped.destination || state.previewTrip.destination;
+      if (mapped.cover_image) state.previewTrip.cover_image = mapped.cover_image;
+      if (isViewingDraftPreview()) renderCenterWorkbench();
+      else renderSidebar();
+      if (state.isFinalizing) {
+        showGenerationStatus('已完成第 2 轮路线与预算优化，正在匹配实景配图…');
+      }
+    }
+
+    function returnToDraftPreview() {
+      if (!state.previewTrip) return;
+      stopActiveStreaming(true);
+      resetPlaceAskState(true);
+      closeLightbox();
+      state.activeTripId = PREVIEW_TRIP_ID;
+      state.viewingVersionNum = null;
+      state.selectedDayFilter = 'all';
+      state.routeDayFilter = 'all';
+      closeMobileDrawers();
+      renderAll();
+      updateFinalizingControls();
     }
 
     // 语义图标配置（长期记忆类别 / 活动类别 / Toast / 表单选项）
@@ -3530,7 +3744,7 @@
       error: { icon: 'x-circle', cls: 'bg-rose-600 text-white' }
     };
 
-    function showToast(message, type = 'info') {
+    function showToast(message, type = 'info', duration = 2600) {
       const container = document.getElementById('toast-container');
       const meta = TOAST_META[type] || TOAST_META.info;
       const el = document.createElement('div');
@@ -3541,10 +3755,14 @@
         el.style.opacity = '0';
         el.style.transform = 'translateY(8px)';
         setTimeout(() => el.remove(), 300);
-      }, 2600);
+      }, duration);
     }
 
     function toggleDropdown(id) {
+      if (isPreviewInteractionLocked()) {
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       const target = document.getElementById(id);
       const isHidden = target.classList.contains('hidden');
       document.getElementById('version-dropdown').classList.add('hidden');
@@ -3570,7 +3788,7 @@
     }
 
     function toggleMobileSidebar() {
-      if (state.isGenerating) return;
+      if (state.isGenerating && !state.isFinalizing) return;
       const sidebar = document.getElementById('left-sidebar');
       const backdrop = document.getElementById('mobile-backdrop');
       const shouldOpen = !sidebar.classList.contains('is-mobile-open');
@@ -3585,7 +3803,7 @@
     }
 
     function toggleMobileChat() {
-      if (state.isGenerating) return;
+      if (state.isGenerating && !state.isFinalizing) return;
       const panel = document.getElementById('right-panel');
       const backdrop = document.getElementById('mobile-backdrop');
       const sidebar = document.getElementById('left-sidebar');
@@ -3870,10 +4088,13 @@
         }).join('');
       }
 
-      // 2. 历史行程列表
-      document.getElementById('saved-trips-count').textContent = state.trips.length;
+      // 2. 历史行程列表（生成态在顶部临时展示正在优化的初稿预览项）
+      const sidebarTrips = (state.previewTrip && state.isFinalizing)
+        ? [state.previewTrip, ...state.trips]
+        : state.trips;
+      document.getElementById('saved-trips-count').textContent = sidebarTrips.length;
       const listEl = document.getElementById('saved-trips-list');
-      if (!state.trips.length) {
+      if (!sidebarTrips.length) {
         listEl.innerHTML = `
           <div class="sidebar-empty-state">
             ${icon('map', 'w-4 h-4')}
@@ -3882,7 +4103,8 @@
         `;
         return;
       }
-      listEl.innerHTML = state.trips.map(trip => {
+      listEl.innerHTML = sidebarTrips.map(trip => {
+        const isPreview = trip.id === PREVIEW_TRIP_ID;
         const isActive = trip.id === state.activeTripId;
         const curVer = trip.versions.find(v => v.version_num === trip.current_version) || trip.versions[trip.versions.length - 1];
         const safeTitle = escapeHtml(trip.title);
@@ -3901,11 +4123,11 @@
                   <span class="sidebar-trip-meta-dot">·</span>
                   <span class="sidebar-trip-meta-item">${icon('wallet', 'w-3 h-3')}¥${safeCost}</span>
                   <span class="sidebar-trip-meta-dot">·</span>
-                  <span class="sidebar-trip-version">v${trip.current_version}</span>
+                  <span class="sidebar-trip-version ${isPreview ? 'text-amber-700 bg-amber-50 border border-amber-200/80 rounded px-1' : ''}">${isPreview ? '优化中' : `v${trip.current_version}`}</span>
                 </span>
               </span>
             </button>
-            ${state.trips.length > 1 ? `
+            ${state.trips.length > 1 && !isPreview ? `
               <button type="button" data-trip-title="${safeTitle}" onclick="askDeleteTrip('${trip.id}', this.dataset.tripTitle)" class="sidebar-trip-delete" aria-label="删除行程：${safeTitle}" title="删除行程">
                 ${icon('trash-2', 'w-3.5 h-3.5')}
               </button>
@@ -4041,6 +4263,7 @@
         renderMapTab();
         scheduleRouteMapRefresh();
       }
+      updateGenerationReturnButton();
     }
 
     function updateTabStyles() {
@@ -5239,7 +5462,8 @@
       if (!trip || !verObj) return;
       const pa = state.placeAsk;
       const hasRef = !!pa.reference;
-      const busy = !!pa.loading || !!state.isRefining || !!state.streaming.active;
+      const finalizing = isPreviewInteractionLocked();
+      const busy = !!pa.loading || !!state.isRefining || !!state.streaming.active || finalizing;
       const titleEl = document.getElementById('chat-panel-title');
       const subtitleEl = document.getElementById('chat-panel-subtitle');
       const versionPill = document.getElementById('chat-active-version-pill');
@@ -5254,7 +5478,9 @@
       const hint = document.getElementById('chat-input-hint');
 
       if (titleEl) titleEl.textContent = 'AI 旅行助手';
-      if (subtitleEl) subtitleEl.textContent = hasRef ? '已引用站点 · 仅解答出行细节' : '局部微调行程 · 站点细节咨询';
+      if (subtitleEl) subtitleEl.textContent = finalizing
+        ? '行程优化中，完成后可微调或导出'
+        : (hasRef ? '已引用站点 · 仅解答出行细节' : '局部微调行程 · 站点细节咨询');
       if (versionPill) {
         versionPill.textContent = hasRef ? `v${pa.reference.versionNum} · 只读` : `基于 v${verObj.version_num} 微调`;
         versionPill.className = hasRef
@@ -5280,18 +5506,28 @@
         errorEl.textContent = pa.error ? `本次咨询未完成：${errorReason}。问题已保留在输入框，可直接重试。` : '';
       }
       if (input) {
-        input.disabled = !!pa.loading;
-        input.placeholder = hasRef ? `问问「${pa.reference.activityName}」的停车、开放时间或预约…` : '输入局部修改意见，例如：把 Day 2 晚餐换成清淡粤菜...';
+        input.disabled = !!pa.loading || finalizing;
+        input.placeholder = finalizing
+          ? '行程优化中，完成后可微调或导出'
+          : (hasRef ? `问问「${pa.reference.activityName}」的停车、开放时间或预约…` : '输入局部修改意见，例如：把 Day 2 晚餐换成清淡粤菜...');
       }
       if (sendBtn) {
         sendBtn.disabled = busy;
-        sendBtn.title = hasRef ? '发送只读站点咨询（不会修改行程）' : '发送微调指令';
+        sendBtn.title = finalizing
+          ? '行程优化中，完成后可微调或导出'
+          : (hasRef ? '发送只读站点咨询（不会修改行程）' : '发送微调指令');
       }
-      if (sendLabel) sendLabel.textContent = pa.loading ? '查询中' : (state.isRefining ? '调整中' : (state.streaming.active ? '输出中' : '发送'));
-      if (hint) hint.textContent = hasRef ? 'Enter 发送 · 只读咨询不改行程' : 'Enter 发送 · Shift+Enter 换行';
+      if (sendLabel) sendLabel.textContent = finalizing ? '优化中' : (pa.loading ? '查询中' : (state.isRefining ? '调整中' : (state.streaming.active ? '输出中' : '发送')));
+      if (hint) hint.textContent = finalizing
+        ? '行程优化中，完成后可微调或导出'
+        : (hasRef ? 'Enter 发送 · 只读咨询不改行程' : 'Enter 发送 · Shift+Enter 换行');
     }
 
     async function submitPlaceQuestion(question) {
+      if (isPreviewInteractionLocked()) {
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       if (state.placeAsk.loading || state.isRefining || state.streaming.active) return;
       const q = String(question || '').trim();
       if (!q) return;
@@ -5585,18 +5821,27 @@
       state.weatherExpanded = false;
       closeMobileDrawers();
       renderAll();
+      updateFinalizingControls();
+      if (tripId === PREVIEW_TRIP_ID) return;
       if (!isLiveMode()) return;
       try {
         const detail = await LiveApiService.getTrip(tripId);
         const mapped = normalizeTripDetail(detail);
         replaceTripInState(mapped);
-        if (state.activeTripId === tripId) renderAll();
+        if (state.activeTripId === tripId) {
+          renderAll();
+          updateFinalizingControls();
+        }
       } catch (err) {
         showToast('加载行程详情失败：' + err.message, 'error');
       }
     }
 
     function previewVersion(versionNum) {
+      if (isPreviewInteractionLocked()) {
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       const trip = getActiveTrip();
       stopActiveStreaming(true);
       resetPlaceAskState(true);
@@ -5620,6 +5865,10 @@
     }
 
     async function rollbackToViewingVersion() {
+      if (isPreviewInteractionLocked()) {
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       const trip = getActiveTrip();
       if (!trip || state.viewingVersionNum === null) return;
       resetPlaceAskState(true);
@@ -5771,6 +6020,10 @@
 
     // 聊天微调提交
     function sendQuickPrompt(text) {
+      if (isPreviewInteractionLocked()) {
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       if (state.isRefining || state.placeAsk.loading) return;
       if (state.placeAsk.reference) resetPlaceAskState(false);
       document.getElementById('chat-input').value = text;
@@ -5779,6 +6032,10 @@
 
     async function handleChatSubmit(e) {
       e.preventDefault();
+      if (isPreviewInteractionLocked()) {
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       if (state.isRefining || state.placeAsk.loading || state.streaming.active) return;
       const input = document.getElementById('chat-input');
       const text = input.value.trim();
@@ -6016,6 +6273,10 @@
 
       // 锁定侧边栏并展开全屏规划进度卡片
       state.isGenerating = true;
+      state.isFinalizing = false;
+      state.previewTrip = null;
+      hideGenerationStatus();
+      updateFinalizingControls();
       if (chatResizeDragState) finishChatPanelResize();
       document.body.classList.add('is-generating-trip');
       syncChatResizeHandle();
@@ -6105,9 +6366,45 @@
 
       const finishGeneratingOverlay = () => {
         state.isGenerating = false;
+        state.isFinalizing = false;
+        state.previewTrip = null;
+        if (state.activeTripId === PREVIEW_TRIP_ID) {
+          state.activeTripId = state.trips[0] ? state.trips[0].id : null;
+        }
         document.body.classList.remove('is-generating-trip');
+        document.body.classList.remove('is-finalizing-trip');
         overlay.classList.add('hidden');
+        hideGenerationStatus();
+        updateFinalizingControls();
         syncChatResizeHandle();
+      };
+
+      let pendingSources = [];
+
+      const finishGenerationWithTrip = (trip) => {
+        const wasViewingPreview = isViewingDraftPreview();
+        stopActiveStreaming(false);
+        resetPlaceAskState(true);
+        closeLightbox();
+        finishGeneratingOverlay();
+        state.trips.unshift(trip);
+        if (wasViewingPreview || !state.activeTripId) {
+          state.activeTripId = trip.id;
+          state.viewingVersionNum = null;
+          state.activeTab = 'timeline';
+          state.selectedDayFilter = 'all';
+          state.routeDayFilter = 'all';
+          state.weatherExpanded = false;
+        }
+        renderAll();
+        updateFinalizingControls();
+        showToast(
+          wasViewingPreview
+            ? `「${trip.title}」生成并反思优化完成！`
+            : `「${trip.title}」优化完成，已保存到历史行程`,
+          'success',
+          3000
+        );
       };
 
       const stepNameToIndex = (name) => {
@@ -6150,13 +6447,19 @@
                 renderSteps();
               }
               appendLog(data.message || '', st === 'running' ? 'running' : st, idx);
+              if (state.isFinalizing) {
+                const statusText = generationStatusTextForStep(data);
+                if (statusText) showGenerationStatus(statusText);
+              }
             },
             onSources: (sources) => {
-              const list = normalizeSources(sources);
+              pendingSources = normalizeSources(sources);
+              const list = pendingSources;
               appendLog(`[Researcher] 已接收 ${list.length} 条调研来源${list.length ? '：' + list.slice(0, 2).map(s => s.title).join(' / ') : ''}`, 'done');
             },
-            onDraft: () => {
+            onDraft: (itinerary) => {
               appendLog('[Planner] 结构化初稿 JSON 已就绪，进入双层反思评审。', 'done');
+              enterDraftPreview(itinerary, formData, pendingSources);
             },
             onCritique: (report) => {
               const r = report || {};
@@ -6165,6 +6468,11 @@
               stepStatuses[3] = r.passed ? 'done' : 'warn';
               if (!r.passed) stepStatuses[4] = 'running';
               renderSteps();
+              applyPreviewCritique(report);
+            },
+            onRevise: (itinerary) => {
+              appendLog('[Planner Round 2] 已收到修正稿，正在完成地理校验。', 'done');
+              applyPreviewRevise(itinerary);
             },
             onFinal: (data) => {
               finalPayload = data;
@@ -6180,31 +6488,51 @@
           newTrip = normalizeTripDetail(finalPayload.trip);
         } else {
           newTrip = await MockApiService.simulateGenerateTripSSE(formData, (evt) => {
+            if (evt.type === 'sources') {
+              pendingSources = normalizeSources(evt.sources || []);
+              return;
+            }
+            if (evt.type === 'draft') {
+              enterDraftPreview(evt.itinerary, formData, pendingSources);
+              return;
+            }
+            if (evt.type === 'critique') {
+              applyPreviewCritique(evt.report);
+              return;
+            }
+            if (evt.type === 'revise') {
+              applyPreviewRevise(evt.itinerary);
+              return;
+            }
+            if (evt.type === 'final') {
+              return;
+            }
             stepStatuses[evt.stepIndex] = evt.status;
             appendLog(evt.log, evt.status, evt.stepIndex);
             renderSteps();
+            if (state.isFinalizing) {
+              if (evt.stepIndex === 3) showGenerationStatus('AI 正在执行规则与四维语义反思评审…');
+              else if (evt.stepIndex === 4) showGenerationStatus(evt.status === 'running' ? 'AI 正在执行第 2 轮路线与预算优化…' : '路线与预算优化已完成，正在匹配实景配图…');
+              else if (evt.stepIndex === 5) showGenerationStatus(evt.status === 'running' ? '正在保存行程与版本栈，即将完成…' : '行程已保存，即将呈现完整看板…');
+            }
           });
         }
       } catch (err) {
+        stopActiveStreaming(false);
+        resetPlaceAskState(true);
         finishGeneratingOverlay();
+        renderAll();
         showToast('生成行程失败：' + (err && err.message ? err.message : err), 'error');
         return;
       }
 
-      state.trips.unshift(newTrip);
-      state.activeTripId = newTrip.id;
-      state.viewingVersionNum = null;
-      state.activeTab = 'timeline';
-      state.selectedDayFilter = 'all';
-      state.routeDayFilter = 'all';
-      state.weatherExpanded = false;
-      stopActiveStreaming(false);
-      resetPlaceAskState(true);
-      closeLightbox();
-
-      finishGeneratingOverlay();
-      renderAll();
-      showToast(`「${newTrip.title}」生成并反思优化完成！`, 'success');
+      if (!newTrip) {
+        finishGeneratingOverlay();
+        renderAll();
+        showToast('生成行程失败：未收到完整行程数据', 'error');
+        return;
+      }
+      finishGenerationWithTrip(newTrip);
     }
 
     /*************************************************************************
@@ -6227,6 +6555,10 @@
     }
 
     async function downloadBackendExport(format) {
+      if (isPreviewInteractionLocked()) {
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       const trip = getActiveTrip();
       if (!trip) return;
       const url = LiveApiService.exportUrl(trip.id, format);
@@ -6258,6 +6590,11 @@
     }
 
     function handleExportICS() {
+      if (isPreviewInteractionLocked()) {
+        document.getElementById('export-dropdown')?.classList.add('hidden');
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       document.getElementById('export-dropdown').classList.add('hidden');
       if (isLiveMode()) {
         downloadBackendExport('ics');
@@ -6314,6 +6651,11 @@
     }
 
     function handleExportMarkdown() {
+      if (isPreviewInteractionLocked()) {
+        document.getElementById('export-dropdown')?.classList.add('hidden');
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       document.getElementById('export-dropdown').classList.add('hidden');
       if (isLiveMode()) {
         downloadBackendExport('md');
@@ -6351,6 +6693,11 @@
     }
 
     function handlePrintPDF() {
+      if (isPreviewInteractionLocked()) {
+        document.getElementById('export-dropdown')?.classList.add('hidden');
+        showToast('行程优化中，完成后可微调或导出', 'info');
+        return;
+      }
       document.getElementById('export-dropdown').classList.add('hidden');
       state.activeTab = 'timeline';
       state.selectedDayFilter = 'all';
